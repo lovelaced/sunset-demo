@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<!--
+  SUNRISE — "the sun is a playhead"
+  a world compiled from its own soundtrack.
+
+  The terrain is the track's spectrogram (x = frequency, z = time).
+  The camera is the playhead. The sun's altitude is the cumulative
+  energy integral of the music. The future is visible as geography.
+
+  139.94 BPM · 178.824s · all hits on measured onsets. jet · 2026
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SUNRISE</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;background:#000;overflow:hidden;height:100%;cursor:none}
+  #gl,#ov{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+  #boot{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;background:#000;color:#cfe3ff;z-index:10;cursor:pointer;
+    font-family:Georgia,serif;transition:opacity .8s}
+  #boot h1{font-size:46px;font-weight:normal;letter-spacing:.55em;margin:0 0 14px;
+    text-indent:.55em;color:#ffd9a0;text-shadow:0 0 30px rgba(255,180,80,.45)}
+  #boot p{font-size:13px;letter-spacing:.35em;opacity:.55;margin:4px}
+  #boot.hide{opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+<div id="boot"><h1>SUNRISE</h1><p>CLICK TO BEGIN</p><p>HEADPHONES · 3 MINUTES</p></div>
+<div id="err" style="display:none;position:fixed;inset:0;z-index:20;background:#200;color:#f88;
+  font:12px monospace;padding:20px;white-space:pre-wrap;overflow:auto"></div>
+<script src="data.js"></script>
+<script id="vs" type="x-shader">#version 300 es
+layout(location=0) in vec2 aP; out vec2 vUv;
+void main(){vUv=aP*0.5+0.5;gl_Position=vec4(aP,0.,1.);}
+</script>
+
+<!-- ============================ SCENE ============================ -->
+<script id="fs-scene" type="x-shader">#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 oC;
+uniform vec2 uRes; uniform float uT; uniform vec4 uA;     // bass mid high overall (live)
+uniform sampler2D uTerr,uEnv,uCum,uWf,uScope,uFFT;
+uniform float uDur;
+
+#define PI 3.14159265
+const float ZS=6.0;        // world units per second of music
+const float XMAX=92.0;     // half-width of the spectral landscape
+// measured events ------------------------------------------------
+const float E_BASS=14.10, E_LIFT=24.41, E_D1=48.050, E_DIP=62.10,
+            E_D2=69.050, E_PEAK=75.90, E_BR1=98.20, E_RD=103.30,
+            E_GLASS=117.0, E_SWELL=123.90, E_FALSE=137.43,
+            E_HOLD=145.60, E_SLAM=145.825, E_AFTER=161.60,
+            E_FINAL=172.100, E_SIL=175.85;
+const float RIP[24]=float[24](117.003,119.147,120.0,121.504,122.144,123.851,
+  127.285,129.035,129.92,131.488,132.373,132.821,133.717,134.165,135.061,
+  137.131,137.589,138.059,141.845,142.571,143.296,143.787,144.533,145.28);
+
+float S(float a,float b,float x){return smoothstep(a,b,x);}
+float imp(float t,float e,float k){float d=t-e;return d>0.?exp(-d*k):0.;}
+float h21(vec2 p){p=fract(p*vec2(234.34,435.345));p+=dot(p,p+34.23);return fract(p.x*p.y);}
+float n2(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+  return mix(mix(h21(i),h21(i+vec2(1,0)),f.x),mix(h21(i+vec2(0,1)),h21(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 p){float a=.5,r=0.;for(int i=0;i<4;i++){r+=a*n2(p);p=p*2.03+13.7;a*=.5;}return r;}
+
+// globals filled by phases() --------------------------------------
+float gHS, gGlass, gWLvl, gDrop, gCum, gEl, gDawn, gClimax, gRev, gTA, gHold;
+vec3  gSun;
+
+float envB(float t){return texture(uEnv,vec2(t/uDur,.5)).r;}
+
+void phases(float t){
+  // breath-freeze animation clock: holds 145.600-145.825, snaps on the slam
+  gHold = step(E_HOLD,t)*(1.-step(E_SLAM,t));
+  gTA   = t - clamp(t-E_HOLD,0.,E_SLAM-E_HOLD) + step(E_SLAM,t)*(E_SLAM-E_HOLD);
+  gCum  = texture(uCum,vec2(t/uDur,.5)).r;
+  gDawn = S(.10,.78,gCum);
+  gEl   = (gCum-.7769)*1.05;                       // sun elevation (rad-ish)
+  gSun  = normalize(vec3(0.,sin(gEl),cos(gEl)));
+  // world height: born in waves, erupts on measured onsets
+  gHS = 0.05*S(E_BASS,17.,t) + 0.16*S(E_LIFT,27.,t)
+      + 0.30*(1.-exp(-max(t-E_D1,0.)*3.0))
+      + 0.18*(1.-exp(-max(t-E_D2,0.)*3.0))
+      + 0.10*S(E_PEAK,80.,t)
+      + 0.21*(1.-exp(-max(t-E_SLAM,0.)*2.5));
+  gHS *= 1.-0.92*S(E_AFTER+4.,E_FINAL,t);          // world flattens for the reveal
+  // glass act: highs die, near terrain melts to sea
+  gGlass = S(E_GLASS-2.,E_GLASS+3.,t)*(1.-S(E_SLAM,E_SLAM+2.5,t));
+  gWLvl  = .8 + envB(t)*2.0*gGlass;                // sub swells heave the sea
+  gDrop  = S(E_D1,E_D1+.6,t)*(1.-S(E_DIP,E_DIP+2.,t))
+         + S(E_D2,E_D2+.5,t)*(1.-S(E_BR1,E_BR1+2.,t))
+         + S(E_RD,E_RD+.5,t)*(1.-S(E_GLASS-2.,E_GLASS,t))
+         + S(E_SLAM,E_SLAM+.4,t)*(1.-S(E_AFTER,E_AFTER+4.,t));
+  gClimax= S(E_SLAM,E_SLAM+.3,t)*(1.-S(E_AFTER+5.,E_FINAL,t));
+  gRev   = S(E_AFTER+1.4,E_FINAL-1.1,t);           // 3D -> waveform reveal
+}
+
+// the land is the spectrogram -------------------------------------
+float terrH(vec2 xz){
+  float u=clamp(xz.y/ZS/uDur,0.,1.);
+  float q=clamp(abs(xz.x)/XMAX,0.,1.);
+  float e=texture(uTerr,vec2(u,1.-q)).r;            // centre=treble, far=bass
+  float amp=1.2+26.*q*q+130.*q*q*q*q;                    // bass = ranges, treble = floor
+  amp*=1.+.22*(n2(vec2(u*52.,step(0.,xz.x)*7.31))-.5);   // break the mirror
+  float h=pow(e,1.15)*amp;
+  h+=fbm(xz*vec2(.30,.18))*(.4+1.3*e)*q*q*3.4;           // detail lives on the walls only
+  h*=smoothstep(.03,.22,q);                              // the playhead's road stays polished
+  h*=mix(1.,smoothstep(.16,.52,q)*.42,gGlass);      // breakdown: melt to glass
+  return h*gHS;
+}
+float march(vec3 ro,vec3 rd,out vec3 pos){
+  float d=.4;
+  for(int i=0;i<104;i++){
+    pos=ro+rd*d;
+    float dh=pos.y-terrH(pos.xz);
+    if(dh<.012*d) return d;
+    d+=clamp(dh*.45,.04,5.0);
+    if(d>340.) break;
+  }
+  return -1.;
+}
+vec3 terrN(vec2 xz,float d){
+  vec2 e=vec2(.22+d*.012,0.);
+  return normalize(vec3(terrH(xz-e.xy)-terrH(xz+e.xy),2.*e.x,terrH(xz-e.yx)-terrH(xz+e.yx)));
+}
+
+// sky --------------------------------------------------------------
+vec3 skyCol(vec3 rd,float t){
+  float up=max(rd.y,0.);
+  vec3 top=mix(vec3(.012,.020,.055),vec3(.20,.38,.66),gDawn);
+  vec3 hor=mix(vec3(.05,.075,.15),
+               mix(vec3(.42,.18,.34),vec3(1.25,.62,.22),S(.52,.82,gCum)),S(.22,.62,gCum));
+  vec3 c=mix(hor,top,pow(up,.58));
+  // pre-dawn corona below the horizon, then the disc itself
+  float az=atan(rd.x,rd.z);
+  float sa=dot(rd,gSun);
+  c+=vec3(1.3,.58,.20)*exp(-abs(az)*3.4)*exp(-max(rd.y-max(gEl,0.),0.)*9.0)
+     *(.08+.92*S(.18,.75,gCum))*.85;
+  float sunV=S(-.012,.025,gEl);
+  c+=vec3(1.9,1.25,.72)*pow(max(sa,0.),900.)*22.*sunV;     // disc
+  c+=vec3(1.6,.95,.5)*pow(max(sa,0.),28.)*1.5*sunV;        // inner corona
+  c+=vec3(1.2,.6,.3)*pow(max(sa,0.),6.)*.22*(.2+sunV);     // wide bloom
+  // god rays at climax
+  float ga=atan(rd.x,rd.y+.10);
+  c+=vec3(1.4,1.0,.6)*pow(max(sa,0.),9.)
+     *pow(max(fbm(vec2(ga*3.1,3.7+gTA*.05))-.36,0.),1.7)*2.0*gClimax;
+  // aurora curtains: live FFT bands as dancing light (climax only)
+  if(gClimax>.003){
+    float au=fract(az/PI*1.4+.5);
+    float band=texture(uFFT,vec2(au,.5)).r;
+    float curt=band*exp(-max(rd.y,0.)*2.1)*smoothstep(.0,.13,rd.y);
+    vec3 acol=mix(vec3(.3,1.0,.75),vec3(1.0,.55,.85),sin(au*9.+gTA*.5)*.5+.5);
+    c+=acol*curt*1.7*gClimax;
+  }
+  // stars: leave as the dawn arrives
+  vec3 sd=rd*140.;
+  float st=step(.9982,h21(floor(sd.xy+sd.z)));
+  c+=vec3(.8,.9,1.1)*st*(.4+.6*sin(gTA*3.+h21(floor(sd.xy))*40.))
+     *(1.-gDawn)*smoothstep(.04,.3,rd.y);
+  // underlit dawn clouds
+  if(rd.y>.015){
+    vec2 cuv=rd.xz/(rd.y+.06);
+    float cl=smoothstep(.46,.78,fbm(cuv*.55+vec2(0.,gTA*.006)));
+    vec3 ccol=mix(c*1.1,vec3(1.25,.6,.3)*(.25+gCum),exp(-rd.y*5.5)*S(.2,.7,gCum));
+    c=mix(c,ccol,cl*.5*smoothstep(.5,.12,rd.y));
+  }
+  return c;
+}
+
+// the final reveal: the world was the waveform -----------------------
+vec3 wfView(vec2 uv,float t){
+  vec3 c=vec3(.004,.006,.014);
+  vec2 sd=uv*240.;
+  c+=vec3(.5,.6,.8)*step(.998,h21(floor(sd)))*.5;            // faint stars
+  float amp=(1.-S(173.4,175.6,t))*.16;                        // collapse to flatline
+  float reach=1.-S(175.9,177.6,t);                            // line shrinks to a point
+  float px=uv.x;
+  if(abs(px-.5)>.5*reach+.002) return c*reach;
+  vec4 w=texture(uWf,vec2(px,.5));
+  float lo=(w.r*2.-1.)*amp, hi=(w.g*2.-1.)*amp, rms=w.b*amp;
+  float y=uv.y-.5;
+  float ph=t/uDur;
+  float played=S(px-.003,px,ph);
+  vec3 gold=vec3(1.25,.82,.38), slate=vec3(.20,.26,.40);
+  float body=S(.006,.0,max(y-hi,lo-y));                       // inside min/max
+  float core=exp(-abs(y)*1.1/max(rms,.004)*.18)*step(.0001,rms+.001);
+  vec3 wc=mix(slate*.6,gold,played);
+  c+=wc*(body*.32+core*.85);
+  c+=gold*exp(-abs(y)*220.)*.35*reach;                        // centre thread
+  // playhead
+  float pd=length(vec2((uv.x-ph)*uRes.x/uRes.y,y));
+  c+=vec3(1.5,1.1,.6)*exp(-pd*46.)*1.4;
+  c+=vec3(1.4,1.0,.55)*exp(-abs(uv.x-ph)*120.)*exp(-abs(y)*5.)*.8;
+  // THE LAST WORD: one giant ring from the playhead dot
+  float fd=t-E_FINAL;
+  if(fd>0.){
+    float r=1.-exp(-fd*.85);
+    c+=vec3(1.5,1.05,.55)*exp(-abs(pd-r*1.1)*26.)*exp(-fd*.75)*2.2;
+    c+=vec3(1.6,1.2,.8)*exp(-fd*2.8)*.9;                      // bloom of the hit
+  }
+  return c;
+}
+
+void main(){
+  float t=uT;
+  phases(t);
+  vec2 uv=(vUv*2.-1.)*vec2(uRes.x/uRes.y,1.);
+
+  // ---------------- camera = playhead ----------------
+  float tA=gTA;
+  float zc=tA*ZS;
+  float weave=S(E_LIFT,30.,t)*(1.-gGlass*.85)*(1.-gRev);
+  float wx=(sin(tA*.21)*5.5+sin(tA*.071)*3.5)*weave;
+  float barPh=(tA-.4)/1.71503;
+  float bob=sin(barPh*PI)*.38*gDrop;                          // halftime weight
+  float cy=2.6
+    +1.6*S(E_LIFT,30.,t)
+    +4.6*(1.-exp(-max(t-E_D1,0.)*1.8))
+    -1.4*S(E_DIP,65.,t)+3.6*(1.-exp(-max(t-E_D2,0.)*1.8))
+    +1.2*S(E_RD,107.,t)
+    -4.4*S(E_GLASS-2.,E_GLASS+4.,t)                           // skim the glass
+    +2.6*S(E_FALSE,142.,t)
+    +13.0*S(E_SLAM,E_SLAM+9.,t)                               // soar
+    +52.0*S(E_AFTER,E_FINAL-2.,t);                            // pull up for the reveal
+  cy+=bob+gWLvl*gGlass*.5;
+  float jolt=imp(t,E_D1,5.)+imp(t,E_D2,5.)+imp(t,E_RD,5.)*.6
+            +imp(t,E_FALSE,4.)*.8+imp(t,E_SLAM,4.5)*1.5+imp(t,E_FINAL,3.)*1.2;
+  float sh=jolt*.22+uA.x*uA.x*.035*gDrop;
+  vec3 ro=vec3(wx+sin(tA*31.7)*sh, cy+sin(tA*27.3)*sh, zc);
+  float lookY=cy*.72 - 1.2 - jolt*1.6
+    + 6.0*S(E_SLAM,E_SLAM+8.,t)*(1.-S(E_AFTER,E_AFTER+6.,t))  // look up at the sun
+    - 26.0*S(E_AFTER+2.,E_FINAL-2.,t);                        // then down at the world
+  vec3 ta=vec3(wx*.4, lookY, zc+30.);
+  vec3 fw=normalize(ta-ro);
+  vec3 rt=normalize(cross(fw,vec3(0,1,0)));
+  vec3 up=cross(rt,fw);
+  float roll=sin(tA*.21)*.06*weave;
+  vec3 rt2=rt*cos(roll)+up*sin(roll), up2=up*cos(roll)-rt*sin(roll);
+  float fov=1.35 - jolt*.18 - gClimax*.12;
+  vec3 rd=normalize(fw*fov+rt2*uv.x+up2*uv.y);
+
+  // ---------------- trace ----------------
+  vec3 col;
+  vec3 pos;
+  float dT=gHS>.002?march(ro,rd,pos):-1.;
+  // glass sea plane
+  float dW=-1.;
+  if(gGlass>.01&&rd.y<-.001){
+    float dw=(gWLvl-ro.y)/rd.y;
+    if(dw>0.&&(dT<0.||dw<dT)) dW=dw;
+  }
+  vec3 skc=skyCol(rd,t);
+  if(dW>0.){
+    vec3 wp=ro+rd*dW;
+    // baked piano-onset ripples, frozen during the breath
+    vec2 g=vec2(0);
+    for(int i=0;i<24;i++){
+      float dt=gTA-RIP[i];
+      if(dt>0.&&dt<7.){
+        vec2 cc=vec2((h21(vec2(float(i),3.7))-.5)*44., RIP[i]*ZS+10.);
+        vec2 dv=wp.xz-cc; float dd=length(dv);
+        float w=sin(dd*2.6-dt*7.5)*exp(-dt*.85)*exp(-dd*.16);
+        g+=normalize(dv+1e-4)*w*.85;
+      }
+    }
+    g+=vec2(n2(wp.xz*.9+gTA*.25)-.5,n2(wp.xz*.9+7.3-gTA*.22)-.5)*.06*(1.+uA.y*2.);
+    vec3 wn=normalize(vec3(-g.x,1.,-g.y));
+    vec3 rr=reflect(rd,wn);
+    rr.y=abs(rr.y)*.5+.02;
+    vec3 refl=skyCol(rr,t);
+    float fr=pow(1.-max(dot(-rd,wn),0.),3.)*.8+.2;
+    col=mix(vec3(.02,.05,.085)+vec3(.07,.15,.16)*envB(t),refl,fr);
+    col+=vec3(1.2,.7,.3)*pow(max(dot(rr,gSun),0.),200.)*2.*S(-.012,.02,gEl);
+    float fg=1.-exp(-dW*.0065);
+    col=mix(col,skc,fg);
+  } else if(dT>0.){
+    vec3 n=terrN(pos.xz,dT);
+    float u=clamp(pos.z/ZS/uDur,0.,1.);
+    float q=clamp(abs(pos.x)/XMAX,0.,1.);
+    float e=texture(uTerr,vec2(u,1.-q)).r;
+    vec3 alb=mix(vec3(.060,.075,.125),vec3(.17,.115,.16),gDawn*q);
+    float sunV=S(-.012,.03,gEl);
+    float dif=max(dot(n,gSun),0.)*sunV;
+    // pre-dawn horizon-glow acts as a warm rim from ahead
+    float rim=max(dot(n,normalize(vec3(0.,.12,1.))),0.)*(.25+.75*gCum)*(1.-sunV);
+    vec3 c0=alb*((.30+.70*n.y)*mix(vec3(.06,.085,.155),vec3(.45,.42,.5),gDawn)*1.45
+            +vec3(1.5,1.05,.62)*dif*1.7
+            +vec3(1.2,.55,.25)*rim*1.1);
+    // the music glows: loud spectrogram cells are emissive veins
+    float vein=smoothstep(.74,.97,e);
+    c0+=vec3(1.35,.85,.32)*vein*(.30+.55*uA.x)*(.35+.65*gDrop)*(.4+.6*gDawn+.6*gClimax);
+    // the road glitters with the hi-hats: emissive treble sparkle, not bumps
+    float road=1.-smoothstep(.03,.22,q);
+    float sp=step(.965,h21(floor(pos.xz*vec2(1.4,2.2))))*e;
+    c0+=vec3(.55,.85,.95)*sp*road*(.18+.82*uA.z)*(.15+.85*gDrop)*S(E_LIFT,E_D1,t);
+    c0+=vec3(.4,.8,.9)*smoothstep(.8,.99,e)*(1.-q)*uA.z*.4;
+    float fg=1.-exp(-dT*.0058);
+    col=mix(c0,skc,fg);
+  } else col=skc;
+
+  // breath-hold: the world goes dark, holds, then detonates
+  col*=1.-gHold*.94;
+
+  // the reveal: pull back until the world is the waveform
+  if(gRev>.0005) col=mix(col,wfView(vUv,t),gRev);
+
+  // the Line — live oscilloscope thread, the protagonist.
+  // born huge, hands the world over by the shallows, returns for the breath
+  float lineG=1.-S(E_LIFT,E_LIFT+11.,t)+gHold;                // alive in acts 0-2 + the breath
+  float la=.16*(1.-S(E_BASS,E_LIFT,t))+.012;
+  float ly=.5-(S(E_BASS,E_LIFT,t))*.04;
+  float sv=(texture(uScope,vec2(vUv.x,.5)).r-.5)*2.;
+  float dl=abs(vUv.y-ly-sv*la);
+  col+=vec3(1.15,.85,.45)*exp(-dl*uRes.y*.09)*(.5+.5*uA.w)*lineG*(1.-gRev);
+
+  oC=vec4(col,1.);
+}
+</script>
+
+<!-- ============================ POST ============================ -->
+<script id="fs-bright" type="x-shader">#version 300 es
+precision highp float; in vec2 vUv; out vec4 oC;
+uniform sampler2D uTex; uniform float uS;
+void main(){
+  vec3 c=texture(uTex,vUv*uS).rgb;
+  float l=dot(c,vec3(.299,.587,.114));
+  oC=vec4(c*smoothstep(.72,1.25,l),1.);
+}
+</script>
+<script id="fs-blur" type="x-shader">#version 300 es
+precision highp float; in vec2 vUv; out vec4 oC;
+uniform sampler2D uTex; uniform vec2 uDir;
+void main(){
+  vec3 a=vec3(0.); float ws[5]=float[5](.227,.194,.121,.054,.016);
+  a+=texture(uTex,vUv).rgb*ws[0];
+  for(int i=1;i<5;i++){
+    a+=texture(uTex,vUv+uDir*float(i)).rgb*ws[i];
+    a+=texture(uTex,vUv-uDir*float(i)).rgb*ws[i];
+  }
+  oC=vec4(a,1.);
+}
+</script>
+<script id="fs-comp" type="x-shader">#version 300 es
+precision highp float; in vec2 vUv; out vec4 oC;
+uniform sampler2D uTex,uBloom,uScope;
+uniform float uT,uS; uniform vec2 uRes; uniform vec4 uA;
+const float E_D1=48.050,E_D2=69.050,E_RD=103.30,E_FALSE=137.43,
+            E_SLAM=145.825,E_FINAL=172.100;
+float S(float a,float b,float x){return smoothstep(a,b,x);}
+float imp(float t,float e,float k){float d=t-e;return d>0.?exp(-d*k):0.;}
+float h21(vec2 p){p=fract(p*vec2(234.34,435.345));p+=dot(p,p+34.23);return fract(p.x*p.y);}
+vec3 aces(vec3 x){return clamp(x*(2.51*x+.03)/(x*(2.43*x+.59)+.14),0.,1.);}
+void main(){
+  float t=uT;
+  float fl=imp(t,E_D1,7.)*.55+imp(t,E_D2,7.)*.6+imp(t,E_RD,7.)*.35
+          +imp(t,E_FALSE,6.)*.5+imp(t,E_SLAM,5.)*1.0+imp(t,E_FINAL,3.2)*.95;
+  float ca=(.0006+fl*.004)*(1.+S(E_SLAM,E_SLAM+.4,t)*(1.-S(160.,166.,t))*.6);
+  vec2 dc=vUv-.5;
+  vec3 c;
+  c.r=texture(uTex,(vUv+dc*ca)*uS).r;
+  c.g=texture(uTex,vUv*uS).g;
+  c.b=texture(uTex,(vUv-dc*ca)*uS).b;
+  float climax=S(E_SLAM,E_SLAM+.3,t)*(1.-S(166.,172.,t));
+  c+=texture(uBloom,vUv).rgb*(.42+.24*climax+fl*.5);
+  c+=vec3(1.35,1.12,.85)*fl;
+  // grade: cool dark -> warm gold as the dawn arrives
+  float warm=S(60.,150.,t);
+  c=mix(c,c*vec3(1.07,1.0,.90),warm*.45);
+  float lum=dot(c,vec3(.299,.587,.114));
+  c=mix(vec3(lum),c,1.04+climax*.1);
+  c=aces(c*1.12);
+  c*=1.-dot(dc,dc)*.85;
+  // crisp scope core (the Line never blurs away while it lives)
+  float lineG=1.-S(24.41,35.4,t)+S(145.60,145.61,t)*(1.-S(145.825,145.835,t));
+  float la=.16*(1.-S(14.1,24.41,t))+.012;
+  float ly=.5-(S(14.1,24.41,t))*.04;
+  float sv=(texture(uScope,vec2(vUv.x,.5)).r-.5)*2.;
+  c+=vec3(1.2,.92,.55)*exp(-abs(vUv.y-ly-sv*la)*uRes.y*.5)*.45*lineG;
+  // grain + dither, fade in
+  c+=(h21(vUv*uRes+fract(t)*113.)-.5)*.012;
+  c*=S(0.,2.2,t);
+  c*=1.-S(177.6,178.7,t);
+  oC=vec4(c,1.);
+}
+</script>
+
+<script>
+'use strict';
+// ===================== boot / data =====================
+const $=id=>document.getElementById(id);
+const glc=$('gl'), ov=$('ov'), boot=$('boot');
+const gl=glc.getContext('webgl2',{antialias:false,alpha:false});
+if(!gl){boot.innerHTML='<p>WebGL2 required</p>';throw 0;}
+function fail(msg){const e=$('err');e.style.display='block';e.textContent+=msg+'\n';}
+window.addEventListener('error',ev=>fail('[js] '+ev.message+' @'+ev.lineno));
+const extF=gl.getExtension('EXT_color_buffer_float')||gl.getExtension('EXT_color_buffer_half_float');
+
+const b64=s=>{const b=atob(s),a=new Uint8Array(b.length);for(let i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a;};
+
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){const e=gl.getShaderInfoLog(s);fail('[shader] '+e);throw new Error(e);}return s;}
+function prog(fsId){const p=gl.createProgram();
+  gl.attachShader(p,sh(gl.VERTEX_SHADER,$('vs').textContent.trim()));
+  gl.attachShader(p,sh(gl.FRAGMENT_SHADER,$(fsId).textContent.trim()));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  return p;}
+const pScene=prog('fs-scene'),pBright=prog('fs-bright'),pBlur=prog('fs-blur'),pComp=prog('fs-comp');
+const quad=gl.createVertexArray();gl.bindVertexArray(quad);
+const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+function tex(w,h,fmt,data,filter){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.texImage2D(gl.TEXTURE_2D,0,fmt[0],w,h,0,fmt[1],fmt[2],data);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,filter||gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,filter||gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);return t;}
+const R8=[gl.R8,gl.RED,gl.UNSIGNED_BYTE], RGBA8=[gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE];
+
+// baked world-body textures
+const tTerr=tex(DATA.terrW,DATA.terrH,R8,b64(DATA.terr));
+const envRaw=b64(DATA.env);
+const tEnv=tex(DATA.envN,1,RGBA8,envRaw);
+const tCum=tex(DATA.cumN,1,R8,b64(DATA.cum));
+const wfRaw=b64(DATA.wf), wfRGBA=new Uint8Array(DATA.wfN*4);
+for(let i=0;i<DATA.wfN;i++){wfRGBA[i*4]=wfRaw[i*3];wfRGBA[i*4+1]=wfRaw[i*3+1];wfRGBA[i*4+2]=wfRaw[i*3+2];wfRGBA[i*4+3]=255;}
+const tWf=tex(DATA.wfN,1,RGBA8,wfRGBA);
+// dynamic audio textures
+const SCN=1024, scopeBuf=new Uint8Array(SCN); scopeBuf.fill(128);
+const tScope=tex(SCN,1,R8,scopeBuf);
+const FFN=16, fftBuf=new Uint8Array(FFN);
+const tFFT=tex(FFN,1,R8,fftBuf);
+
+// ===================== framebuffers =====================
+let W=0,H=0,SW=0,SH=0,scale=1,drs=0.8;
+const HDR=extF?[gl.RGBA16F,gl.RGBA,gl.HALF_FLOAT]:RGBA8;
+let fbScene,txScene,fbB=[],txB=[];
+const BW=480,BH=270;
+function mkFB(w,h,fmt){const t=tex(w,h,fmt,null);const f=gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw new Error('FBO');
+  return [f,t];}
+function resize(){
+  const dpr=Math.min(devicePixelRatio||1,1.6);
+  W=Math.round(innerWidth*dpr);H=Math.round(innerHeight*dpr);
+  glc.width=W;glc.height=H;
+  ov.width=Math.round(innerWidth*dpr);ov.height=Math.round(innerHeight*dpr);
+  SW=Math.round(W*0.62);SH=Math.round(H*0.62);          // scene at ~62%, bloom soft-fills
+  [fbScene,txScene]=mkFB(SW,SH,HDR);
+  fbB=[];txB=[];
+  for(let i=0;i<2;i++){const[f,t]=mkFB(BW,BH,HDR);fbB.push(f);txB.push(t);}
+}
+addEventListener('resize',resize);resize();
+
+// ===================== audio =====================
+const audio=new Audio('sunrise.wav');audio.preload='auto';
+let actx,analyser,tdata,fdata,started=false;
+const bands={x:0,y:0,z:0,w:0};
+function startAudio(){
+  // file:// media is origin-null: routing it through WebAudio yields silence.
+  // Play direct instead — FFT/scope degrade gracefully (audio is multiplier-only).
+  if(location.protocol==='file:')return;
+  actx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=actx.createMediaElementSource(audio);
+  analyser=actx.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=0.55;
+  src.connect(analyser);analyser.connect(actx.destination);
+  tdata=new Uint8Array(analyser.fftSize);
+  fdata=new Uint8Array(analyser.frequencyBinCount);
+}
+function pollAudio(){
+  if(!analyser)return;
+  analyser.getByteTimeDomainData(tdata);
+  for(let i=0;i<SCN;i++)scopeBuf[i]=tdata[Math.floor(i/SCN*tdata.length)];
+  gl.bindTexture(gl.TEXTURE_2D,tScope);
+  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,SCN,1,gl.RED,gl.UNSIGNED_BYTE,scopeBuf);
+  analyser.getByteFrequencyData(fdata);
+  const avg=(a,b)=>{let s=0;for(let i=a;i<b;i++)s+=fdata[i];return s/(b-a)/255;};
+  const k=0.62;
+  bands.x=Math.max(avg(1,6),bands.x*0.86);
+  bands.y=bands.y*k+avg(8,42)*(1-k);
+  bands.z=bands.z*k+avg(48,200)*(1-k);
+  bands.w=bands.w*k+avg(1,256)*(1-k);
+  for(let i=0;i<FFN;i++){
+    const a=Math.floor(Math.pow(2,i/FFN*7.6))+1,b=Math.floor(Math.pow(2,(i+1)/FFN*7.6))+2;
+    fftBuf[i]=Math.min(255,avg(a,Math.min(b,512))*340);
+  }
+  gl.bindTexture(gl.TEXTURE_2D,tFFT);
+  gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,FFN,1,gl.RED,gl.UNSIGNED_BYTE,fftBuf);
+}
+
+// ===================== greetz constellations =====================
+const ovx=ov.getContext('2d');
+function wordPoints(word){
+  const c=document.createElement('canvas');c.width=560;c.height=80;
+  const x=c.getContext('2d');x.font='52px Georgia';x.fillStyle='#fff';
+  x.textBaseline='middle';x.fillText(word,8,42);
+  const d=x.getImageData(0,0,560,80).data,pts=[];
+  for(let y=0;y<80;y+=5)for(let xx=0;xx<560;xx+=5)
+    if(d[(y*560+xx)*4+3]>120&&Math.random()<.6)
+      pts.push([xx/560+(Math.random()-.5)*.004,y/80+(Math.random()-.5)*.03]);
+  return pts;
+}
+const GREETZ=[
+  {w:'hello',            t0:5.0,  t1:13.0, x:.50,y:.22,s:.30},
+  {w:'amen breakpoint',  t0:31.0, t1:42.0, x:.32,y:.16,s:.42},
+  {w:'germinate',        t0:88.0, t1:96.0, x:.68,y:.14,s:.34},
+  {w:'genesis  ·  flux', t0:122.5,t1:131.5,x:.50,y:.16,s:.44},
+  {w:'signal from the deep',t0:131.5,t1:140.5,x:.50,y:.13,s:.50},
+].map(g=>(g.pts=wordPoints(g.w),g));
+function drawOverlay(t){
+  const w=ov.width,h=ov.height;
+  ovx.clearRect(0,0,w,h);
+  for(const g of GREETZ){
+    if(t<g.t0||t>g.t1)continue;
+    const a=Math.min((t-g.t0)/2.2,1,(g.t1-t)/2.2);
+    for(let i=0;i<g.pts.length;i++){
+      const p=g.pts[i];
+      const px=(g.x-g.s/2+p[0]*g.s)*w, py=(g.y-g.s*.07+p[1]*g.s*.14)*h;
+      const tw=.55+.45*Math.sin(t*2.4+i*7.1);
+      ovx.fillStyle=`rgba(8,12,30,${(a*.5*tw).toFixed(3)})`;          // dark halo for contrast
+      ovx.beginPath();ovx.arc(px,py,w*.0024,0,7);ovx.fill();
+      ovx.fillStyle=`rgba(235,242,255,${(a*.92*tw).toFixed(3)})`;
+      ovx.beginPath();ovx.arc(px,py,w*.0012+(i%7===0?w*.0008:0),0,7);ovx.fill();
+    }
+  }
+  // end card
+  if(t>175.6){
+    const a=Math.min((t-175.6)/1.4,1)*Math.min(1,(178.7-t)/0.9+1);
+    ovx.textAlign='center';
+    ovx.fillStyle=`rgba(255,214,150,${(a*.95).toFixed(3)})`;
+    ovx.font=`${Math.round(h*.055)}px Georgia`;
+    ovx.fillText('S U N R I S E',w/2,h*.46);
+    ovx.fillStyle=`rgba(190,205,235,${(a*.6).toFixed(3)})`;
+    ovx.font=`${Math.round(h*.016)}px Georgia`;
+    ovx.fillText('you were inside the song the whole time',w/2,h*.535);
+    ovx.fillText('a world compiled from its own soundtrack · jet 2026',w/2,h*.575);
+  }
+}
+
+// ===================== render =====================
+function uni(p,n){return gl.getUniformLocation(p,n);}
+function bindTex(p,name,unit,t){gl.activeTexture(gl.TEXTURE0+unit);
+  gl.bindTexture(gl.TEXTURE_2D,t);gl.uniform1i(uni(p,name),unit);}
+let lastFT=performance.now(),ftAvg=16;
+const qp=new URLSearchParams(location.search);
+const devT=qp.has('t')?parseFloat(qp.get('t')):null;
+const isShot=qp.has('shot');
+let forceT=null;
+window.__seek=s=>{forceT=s;};
+window.__info=()=>({started,drs:+drs.toFixed(3),hdr:!!extF,w:W,h:H});
+if(qp.has('auto')){started=true;boot.classList.add('hide');forceT=devT||0;}
+
+function frame(){
+  requestAnimationFrame(frame);
+  const now=performance.now();
+  ftAvg=ftAvg*.93+(now-lastFT)*.07;lastFT=now;
+  if(!isShot){ if(ftAvg>20&&drs>.5)drs-=.005; else if(ftAvg<11&&drs<1)drs+=.003; }
+  const t=forceT!==null?forceT:(audio.currentTime||0);
+  pollAudio();
+
+  const sw=Math.round(SW*drs),shh=Math.round(SH*drs);
+  // scene
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbScene);
+  gl.viewport(0,0,sw,shh);
+  gl.useProgram(pScene);
+  gl.uniform2f(uni(pScene,'uRes'),sw,shh);
+  gl.uniform1f(uni(pScene,'uT'),t);
+  gl.uniform1f(uni(pScene,'uDur'),DATA.dur);
+  gl.uniform4f(uni(pScene,'uA'),bands.x,bands.y,bands.z,bands.w);
+  bindTex(pScene,'uTerr',0,tTerr);bindTex(pScene,'uEnv',1,tEnv);
+  bindTex(pScene,'uCum',2,tCum);bindTex(pScene,'uWf',3,tWf);
+  bindTex(pScene,'uScope',4,tScope);bindTex(pScene,'uFFT',5,tFFT);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  const uS=[sw/SW,shh/SH];
+  // bright
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbB[0]);
+  gl.viewport(0,0,BW,BH);gl.useProgram(pBright);
+  gl.uniform1f(uni(pBright,'uS'),uS[0]);
+  bindTex(pBright,'uTex',0,txScene);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  // blur x4
+  gl.useProgram(pBlur);
+  for(let i=0;i<2;i++){
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fbB[1]);
+    gl.uniform2f(uni(pBlur,'uDir'),1.6/BW,0);
+    bindTex(pBlur,'uTex',0,txB[0]);gl.drawArrays(gl.TRIANGLES,0,3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fbB[0]);
+    gl.uniform2f(uni(pBlur,'uDir'),0,1.6/BH);
+    bindTex(pBlur,'uTex',0,txB[1]);gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  // composite
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.viewport(0,0,W,H);gl.useProgram(pComp);
+  gl.uniform2f(uni(pComp,'uRes'),W,H);
+  gl.uniform1f(uni(pComp,'uT'),t);
+  gl.uniform1f(uni(pComp,'uS'),uS[0]);
+  gl.uniform4f(uni(pComp,'uA'),bands.x,bands.y,bands.z,bands.w);
+  bindTex(pComp,'uTex',0,txScene);bindTex(pComp,'uBloom',1,txB[0]);
+  bindTex(pComp,'uScope',2,tScope);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  drawOverlay(t);
+}
+
+boot.addEventListener('click',()=>{
+  if(started)return;started=true;
+  startAudio();
+  if(devT!==null)audio.currentTime=devT;
+  if(isShot)audio.muted=true;
+  audio.play().then(()=>actx&&actx.resume());
+  boot.classList.add('hide');
+});
+addEventListener('keydown',e=>{
+  if(e.key===' '){audio.paused?audio.play():audio.pause();e.preventDefault();}
+  if(e.key==='ArrowRight')audio.currentTime+=5;
+  if(e.key==='ArrowLeft')audio.currentTime-=5;
+  if(e.key==='f')document.documentElement.requestFullscreen();
+});
+window.__demo={ready:()=>started,t:()=>audio.currentTime};
+frame();
+</script>
+</body>
+</html>
